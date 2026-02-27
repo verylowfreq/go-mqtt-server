@@ -42,6 +42,6 @@ func main() {
 			fmt.Println("Error on accepting:", err.Error())
 			os.Exit(-2)
 		}
-		go server.HandleRequest(conn)
+		go server.HandleClient(conn)
 	}
 }

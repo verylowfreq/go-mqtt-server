@@ -2,7 +2,9 @@ package mqtt
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -99,6 +101,15 @@ func (s *MQTTServer) AddNewClient(conn net.Conn, data MQTTConnectData) (MQTTClie
 	return client, nil
 }
 
+func (s *MQTTServer) GetClient(conn net.Conn) (MQTTClient, error) {
+	for _, client := range s.Clients {
+		if client.TcpConnection == conn {
+			return client, nil
+		}
+	}
+	return MQTTClient{}, errors.New("not found")
+}
+
 func (s *MQTTServer) SendCONNACK(conn net.Conn, code uint8) error {
 	var err error
 	var b0 = uint8(MQTT_TYPE_CONNACK << 4)
@@ -119,7 +130,25 @@ func (s *MQTTServer) SendCONNACK(conn net.Conn, code uint8) error {
 	return nil
 }
 
-type MQTTHeader struct {
+func (s *MQTTServer) SendSUBACK(conn net.Conn, messageID uint16, d SubscribeData) error {
+	var err error
+	resp_bytes := make([]byte, 2+2+len(d.Topics))
+	resp_bytes[0] = byte(MQTT_TYPE_SUBACK << 4)
+	resp_bytes[1] = byte(2 + len(d.Topics))
+	resp_bytes[2] = byte(messageID >> 8)
+	resp_bytes[3] = byte(messageID & 0xff)
+	for i := range len(d.Topics) {
+		resp_bytes[4+i] = 0
+	}
+	fmt.Println("Send SUBACK:", resp_bytes)
+	_, err = conn.Write(resp_bytes)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+type FixedHeader struct {
 	MessageType  uint8
 	DupFlag      bool
 	QoSLevel     uint8
@@ -146,10 +175,22 @@ type MQTTConnectData struct {
 	Password    string
 }
 
-func ParseMQTTHeader(stream io.Reader) (MQTTHeader, error) {
+type SubscribeData struct {
+	MessageID uint16
+	Topics    []struct {
+		TopicName string
+		QoSLevel  uint8
+	}
+}
+
+func parseFixedHeader(stream io.Reader) (FixedHeader, error) {
+	var err error
 	var byte0 uint8
-	binary.Read(stream, binary.BigEndian, &byte0)
-	header := MQTTHeader{
+	err = binary.Read(stream, binary.BigEndian, &byte0)
+	if err != nil {
+		return FixedHeader{}, err
+	}
+	header := FixedHeader{
 		MessageType:  byte0 >> 4,
 		DupFlag:      byte0&0x08 != 0,
 		QoSLevel:     (byte0 >> 1) & 0x03,
@@ -158,8 +199,11 @@ func ParseMQTTHeader(stream io.Reader) (MQTTHeader, error) {
 	}
 	for i := range 4 {
 		var b uint8
-		binary.Read(stream, binary.BigEndian, &b)
-		header.RemainLength += uint16(b&0x7f) * uint16(math.Pow(float64(i), 128))
+		err = binary.Read(stream, binary.BigEndian, &b)
+		if err != nil {
+			return FixedHeader{}, nil
+		}
+		header.RemainLength += uint16(b&0x7f) * uint16(math.Pow(128, float64(i)))
 		if b < 0x80 {
 			break
 		}
@@ -167,7 +211,46 @@ func ParseMQTTHeader(stream io.Reader) (MQTTHeader, error) {
 	return header, nil
 }
 
-func (s *MQTTServer) HandleRequest(conn net.Conn) {
+func parseSubscribeData(s io.Reader, header FixedHeader) (SubscribeData, error) {
+	var d SubscribeData
+	var err error
+	if header.RemainLength < 2 {
+		return d, fmt.Errorf("invalid SUBSCRIBE remaining length: %d", header.RemainLength)
+	}
+	err = binary.Read(s, binary.BigEndian, &d.MessageID)
+	if err != nil {
+		return d, err
+	}
+	var buf = make([]byte, header.RemainLength-2)
+	_, err = io.ReadFull(s, buf)
+	if err != nil {
+		return d, err
+	}
+	bufstream := bytes.NewReader(buf)
+	for bufstream.Len() > 0 {
+		var topic string
+		var qos uint8
+		topic, err = readUTF8String(bufstream)
+		if err != nil {
+			if err == io.EOF {
+				return d, nil
+			}
+			return d, err
+		}
+		err = binary.Read(bufstream, binary.BigEndian, &qos)
+		if err != nil {
+			return d, err
+		}
+		d.Topics = append(d.Topics, struct {
+			TopicName string
+			QoSLevel  uint8
+		}{topic, qos})
+
+	}
+	return d, nil
+}
+
+func (s *MQTTServer) HandleClient(conn net.Conn) {
 	var err error
 
 	reader := bufio.NewReader(conn)
@@ -194,19 +277,25 @@ func (s *MQTTServer) HandleRequest(conn net.Conn) {
 	// header.RetainFlag = bool((b0 & 0x01) != 0)
 	// header.RemainLength = uint16(b1)
 
-	var header MQTTHeader
-	header, err = ParseMQTTHeader(reader)
+	for {
+		var header FixedHeader
+		header, err = parseFixedHeader(reader)
+		if err != nil {
+			fmt.Println("Error on parser fixed header: ", err.Error())
+			return
+		}
 
-	fmt.Println("Header:", header)
+		fmt.Println("Header:", header)
 
-	err = handleMQTTRequest(s, conn, reader, header)
-	if err != nil {
-		fmt.Println("Error on handling packet:", err.Error())
+		err = handleMQTTRequest(s, conn, reader, header)
+		if err != nil {
+			fmt.Println("Error on handling packet:", err.Error())
+		}
 	}
 	// }
 }
 
-func handleMQTTRequest(server *MQTTServer, conn net.Conn, stream io.Reader, header MQTTHeader) error {
+func handleMQTTRequest(server *MQTTServer, conn net.Conn, stream io.Reader, header FixedHeader) error {
 	if header.MessageType == MQTT_TYPE_CONNECT {
 		var err error
 		var conndata MQTTConnectData
@@ -283,6 +372,22 @@ func handleMQTTRequest(server *MQTTServer, conn net.Conn, stream io.Reader, head
 		// }
 
 		return nil
+	} else if header.MessageType == MQTT_TYPE_SUBSCRIBE {
+		d, err := parseSubscribeData(stream, header)
+		if err != nil {
+			return err
+		}
+		fmt.Println("Subscribe data: ", d)
+		client, err := server.GetClient(conn)
+		if err != nil {
+			return err
+		}
+		for _, topic := range d.Topics {
+			client.SubscribedTopics = append(client.SubscribedTopics, topic.TopicName)
+		}
+		fmt.Println("Topic subscribed: ", client.SubscribedTopics)
+
+		err = server.SendSUBACK(client.TcpConnection, d.MessageID, d)
 	}
 
 	return nil

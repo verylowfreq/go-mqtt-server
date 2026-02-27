@@ -2,10 +2,12 @@ import time
 from paho.mqtt import client as mqtt_client
 
 def on_connect(client, userdata, flags, rc):
-        if rc == 0:
-            print("MQTTブローカーに接続しました！")
-        else:
-            print("接続に失敗しました、リターンコード %d\n", rc)
+    if rc == 0:
+        print("MQTTブローカーに接続しました！")
+        client.on_subscribe = lambda c,d,f,rc: print(c,d,f,rc)
+        client.subscribe("test")
+    else:
+        print("接続に失敗しました、リターンコード %d\n", rc)
 
 client = mqtt_client.Client(client_id='client-1')
 client.username_pw_set('UserAlpha', "SECRET")
