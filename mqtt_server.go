@@ -37,11 +37,11 @@ func main() {
 	fmt.Println("Listening on ", server.Address)
 
 	for {
-		conn, err := server.Accept()
+		client, err := server.Accept()
 		if err != nil {
 			fmt.Println("Error on accepting:", err.Error())
 			os.Exit(-2)
 		}
-		go server.HandleClient(conn)
+		go server.HandleClient(client)
 	}
 }

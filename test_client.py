@@ -5,7 +5,10 @@ def on_connect(client, userdata, flags, rc):
     if rc == 0:
         print("MQTTブローカーに接続しました！")
         client.on_subscribe = lambda c,d,f,rc: print(c,d,f,rc)
+        print("Subscribe")
         client.subscribe("test")
+        time.sleep(0.5)
+        client.publish("test", "hello, world")
     else:
         print("接続に失敗しました、リターンコード %d\n", rc)
 
